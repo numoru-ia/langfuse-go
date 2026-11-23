@@ -4,7 +4,10 @@
 [![License](https://img.shields.io/badge/license-Apache%202.0-blue.svg)](LICENSE)
 [![Go Version](https://img.shields.io/badge/go-1.21%2B-00ADD8.svg)](https://go.dev)
 
-> **Minimal, zero-dependency Go client for [Langfuse](https://langfuse.com) v3.** A lean ingestion SDK designed for high-throughput LLM observability in production Go services — works with both self-hosted Langfuse and Langfuse Cloud.
+> **Minimal, zero-dependency Go client for [Langfuse](https://langfuse.com).** Exports traces over OpenTelemetry (OTLP/HTTP, JSON) to Langfuse Cloud v4 and self-hosted Langfuse ≥ 3.22 — no OTel SDK required.
+
+> [!IMPORTANT]
+> **v0.2.0 (2026-11-23): moved from `/api/public/ingestion` to OpenTelemetry.** Langfuse Cloud became v4-only on 2026-11-16 and removed legacy trace ingestion ([compatibility table](https://langfuse.com/docs/compatibility)), so v0.1 silently stopped delivering traces to Cloud. Upgrade with `go get github.com/numoru-ia/langfuse-go@v0.2.0`; the API is backward compatible. See [CHANGELOG.md](CHANGELOG.md).
 
 Used in production across Numoru open-source projects (`agent-memory-go`, `geo-audit`, `mcp-templates-es`, `mcp-office-assistant`).
 
@@ -12,11 +15,12 @@ Used in production across Numoru open-source projects (`agent-memory-go`, `geo-a
 
 ## Why another Langfuse client?
 
-The official Langfuse SDKs are Python/JS-first. Go teams that need LLM tracing typically hand-roll a client or pull in a heavy OpenTelemetry pipeline. `langfuse-go` sits in between: a single-file client that speaks Langfuse's native ingestion API, batches events in memory, and flushes asynchronously.
+The official Langfuse SDKs are Python/JS-first. Go teams that need LLM tracing typically hand-roll a client or pull in a heavy OpenTelemetry pipeline. `langfuse-go` sits in between: a single-file client that writes OTLP/JSON with Langfuse's documented `langfuse.*` span attributes (plus `gen_ai.*` semantic conventions), batches spans in memory, and flushes asynchronously.
 
 | Feature | `langfuse-go` | Official Python SDK | OpenTelemetry → Langfuse | Hand-rolled `http.Client` |
 |---|---|---|---|---|
 | Native Go | ✅ | ❌ | ✅ | ✅ |
+| Works on Langfuse Cloud v4 | ✅ (OTLP) | ✅ | ✅ | depends |
 | Zero external deps | ✅ | ❌ | ❌ | ✅ |
 | Async batching | ✅ | ✅ | ✅ | ❌ |
 | Configurable flush interval | ✅ | ✅ | ✅ | ❌ |
@@ -43,6 +47,8 @@ package main
 
 import (
     "context"
+    "log"
+    "os"
     "time"
 
     langfuse "github.com/numoru-ia/langfuse-go"
@@ -50,12 +56,16 @@ import (
 
 func main() {
     lf := langfuse.New(langfuse.Config{
-        BaseURL:       "https://langfuse.numoru.com",
-        PublicKey:     "pk-lf-...",
-        SecretKey:     "sk-lf-...",
-        FlushInterval: 3 * time.Second,
+        BaseURL:     "https://cloud.langfuse.com", // or https://us.cloud.langfuse.com, or self-hosted
+        PublicKey:   os.Getenv("LANGFUSE_PUBLIC_KEY"),
+        SecretKey:   os.Getenv("LANGFUSE_SECRET_KEY"),
+        ServiceName: "support-agent",
+        Environment: "production",
+        OnError:     func(err error) { log.Println("langfuse:", err) },
     })
     defer lf.Close(context.Background())
+
+    start := time.Now()
 
     trace := lf.Trace(&langfuse.TraceInput{
         Name:      "support-agent",
@@ -67,14 +77,19 @@ func main() {
 
     trace.Generation(&langfuse.GenerationInput{
         Name:   "agent-turn",
-        Model:  "claude-sonnet-4-6",
+        Model:  "claude-sonnet-5-5",
         Input:  "What's my outstanding balance?",
         Output: "Your current balance is $1,240 MXN.",
         Usage: &langfuse.Usage{
             InputTokens:  128,
             OutputTokens: 42,
-            TotalTokens:  170,
         },
+        StartTime: start, EndTime: time.Now(),
+    })
+
+    trace.Span(&langfuse.SpanInput{
+        Name: "lookup-balance", Type: "tool",
+        Input: map[string]any{"account": "acme-01"}, Output: 1240,
     })
 }
 ```
@@ -91,7 +106,7 @@ flowchart LR
     B --> C{{In-memory buffer}}
     D[flushLoop goroutine] -->|every FlushInterval| E[Client.Flush]
     E --> C
-    E -->|HTTP POST /api/public/ingestion| F[(Langfuse API)]
+    E -->|POST /api/public/otel/v1/traces (OTLP/JSON)| F[(Langfuse API)]
     G[Close / Flush] --> E
     F -->|200 OK| H[Langfuse UI / Dashboards]
 
@@ -106,7 +121,7 @@ flowchart LR
 stateDiagram-v2
     [*] --> Initialized: New(cfg)
     Initialized --> Running: flushLoop started
-    Running --> Running: Trace() / Generation() append events
+    Running --> Running: Generation() / Span() append spans
     Running --> Flushing: ticker fires OR Flush() called
     Flushing --> Running: batch sent (buffer emptied)
     Running --> Closing: Close(ctx)
@@ -131,15 +146,14 @@ sequenceDiagram
     participant API as Langfuse API
 
     App->>LF: lf.Trace(TraceInput{...})
-    LF->>Buf: append(trace-create event)
-    LF-->>App: *Trace handle
+    LF-->>App: *Trace handle (OTel trace id, nothing sent yet)
 
     App->>LF: trace.Generation(GenerationInput{...})
-    LF->>Buf: append(generation-create event)
+    LF->>Buf: append(span: langfuse.observation.type=generation)
 
     Note over Loop,Buf: Every FlushInterval (default 3s)
     Loop->>Buf: drain buffer
-    Loop->>API: POST /api/public/ingestion<br/>Basic auth (pk:sk)
+    Loop->>API: POST /api/public/otel/v1/traces<br/>Basic auth (pk:sk) + x-langfuse-ingestion-version: 4
     API-->>Loop: 2xx / error
 
     App->>LF: lf.Close(ctx)  // on shutdown
@@ -157,7 +171,9 @@ sequenceDiagram
 | `Config` | Base URL, credentials, flush interval, optional `*http.Client` |
 | `New(Config) *Client` | Construct the client and start the flush loop |
 | `*Client.Trace(*TraceInput) *Trace` | Open a new trace; returns a handle for child events |
-| `*Trace.Generation(*GenerationInput)` | Record an LLM call (model, input, output, token usage) under the trace |
+| `*Trace.ID() string` | OTel trace id = Langfuse trace id (use it to attach scores) |
+| `*Trace.Generation(*GenerationInput)` | Record an LLM call: model, parameters, input/output, usage, cost, timing, prompt name/version, level |
+| `*Trace.Span(*SpanInput)` | Record a non-LLM step; `Type` can be `tool`, `retriever`, `agent`, `guardrail`… |
 | `*Client.Flush(ctx) error` | Synchronously send any buffered events |
 | `*Client.Close(ctx) error` | Stop the flush loop and drain the buffer |
 
@@ -170,6 +186,14 @@ sequenceDiagram
 | `SecretKey` | — (required) | Langfuse project secret key (`sk-lf-…`) |
 | `FlushInterval` | `3s` | How often the background goroutine flushes |
 | `HTTPClient` | `&http.Client{Timeout: 10s}` | Inject for custom transports, proxies, or retries |
+| `MaxBufferedSpans` | `10000` | Buffer cap; oldest spans are dropped (and reported) when full |
+| `ServiceName` | `langfuse-go` | OTel `service.name` resource attribute |
+| `Environment`, `Release`, `Version` | — | Applied to every trace (`langfuse.environment`, `langfuse.release`, `langfuse.version`) |
+| `OnError` | — | Receives background flush errors and dropped-span notices |
+
+### What is sent
+
+One OTLP `ExportTraceServiceRequest` per flush, as JSON, with `Authorization: Basic base64(pk:sk)` and `x-langfuse-ingestion-version: 4` (real-time ingestion into the v4 data model). Trace-level attributes (`langfuse.trace.name`, `langfuse.user.id`, `langfuse.session.id`, `langfuse.trace.tags`, `langfuse.trace.metadata.*`) are copied onto **every** span, as Langfuse recommends, so you can filter on any observation. Generations set `langfuse.observation.type=generation`, `langfuse.observation.model.name`, `langfuse.observation.usage_details` (`input`/`output`/`total`) and the matching `gen_ai.*` keys. Attribute reference: [Langfuse OpenTelemetry docs](https://langfuse.com/integrations/native/opentelemetry).
 
 ---
 
@@ -191,11 +215,12 @@ Spin up the full self-hosted stack (Langfuse + Postgres + ClickHouse + Redis) in
 
 ## Roadmap
 
-- [ ] `Span` events (non-LLM sub-operations within a trace)
-- [ ] `Score` events for evaluation feedback loops
-- [ ] Retry with exponential backoff on 5xx
-- [ ] OpenTelemetry bridge (opt-in adapter)
-- [ ] Streaming ingestion for very high QPS workloads
+- [x] `Span` observations (tool, retriever, agent, guardrail…) — v0.2.0
+- [x] OpenTelemetry export (OTLP/HTTP JSON) — v0.2.0
+- [ ] Nested observations (parent span ids)
+- [ ] `Score` creation (`/api/public/scores`) for evaluation feedback loops
+- [ ] Retry with exponential backoff on 5xx / 429
+- [ ] gzip request bodies
 
 ---
 
