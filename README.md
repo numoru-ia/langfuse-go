@@ -9,7 +9,7 @@
 > [!IMPORTANT]
 > **v0.2.0 (2026-11-23): moved from `/api/public/ingestion` to OpenTelemetry.** Langfuse Cloud became v4-only on 2026-11-16 and removed legacy trace ingestion ([compatibility table](https://langfuse.com/docs/compatibility)), so v0.1 silently stopped delivering traces to Cloud. Upgrade with `go get github.com/numoru-ia/langfuse-go@v0.2.0`; the API is backward compatible. See [CHANGELOG.md](CHANGELOG.md).
 
-Used in production across Numoru open-source projects (`agent-memory-go`, `geo-audit`, `mcp-templates-es`, `mcp-office-assistant`).
+Companion article: [Memory for your AI agents without losing control or audit](https://numoru.com/en/contributions/langfuse-redis-memoria-agentes) ([español](https://numoru.com/es/contributions/langfuse-redis-memoria-agentes)).
 
 ---
 
